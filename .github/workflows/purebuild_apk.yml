@@ -9,7 +9,7 @@ on:
         type: string
       project_type:
         description: 'WEB_STATIC | WEB_SPA_DIST | ANDROID_GRADLE | APP_BUNDLE_AAB | SINGLE_SOURCE_FILE | CAPACITOR_CORDOVA'
-        required: true
+        required: false
         default: 'WEB_STATIC'
         type: string
       app_name:
@@ -75,8 +75,6 @@ jobs:
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
-        with:
-          accept-license: true
 
       - name: Cache Gradle dependencies
         uses: actions/cache@v4
