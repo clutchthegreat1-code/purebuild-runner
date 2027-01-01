@@ -5,7 +5,7 @@ on:
     inputs:
       build_id:
         description: 'Unique Build ID'
-        required: true
+        required: false
         type: string
       project_type:
         description: 'WEB_STATIC | WEB_SPA_DIST | ANDROID_GRADLE | APP_BUNDLE_AAB | SINGLE_SOURCE_FILE | CAPACITOR_CORDOVA'
@@ -14,12 +14,12 @@ on:
         type: string
       app_name:
         description: 'App Display Name'
-        required: true
+        required: false
         default: 'PureBuild App'
         type: string
       package_id:
         description: 'Android Package ID'
-        required: true
+        required: false
         default: 'com.purebuild.app'
         type: string
       version_name:
@@ -34,7 +34,7 @@ on:
         type: string
       build_type:
         description: 'debug or release'
-        required: true
+        required: false
         default: 'debug'
         type: string
       orientation:
