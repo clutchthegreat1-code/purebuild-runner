@@ -1,0 +1,463 @@
+name: PureBuild APK Compiler
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_id:
+        description: 'Unique Build ID'
+        required: true
+        type: string
+      project_type:
+        description: 'WEB_STATIC | WEB_SPA_DIST | ANDROID_GRADLE | APP_BUNDLE_AAB | SINGLE_SOURCE_FILE | CAPACITOR_CORDOVA'
+        required: true
+        default: 'WEB_STATIC'
+        type: string
+      app_name:
+        description: 'App Display Name'
+        required: true
+        default: 'PureBuild App'
+        type: string
+      package_id:
+        description: 'Android Package ID'
+        required: true
+        default: 'com.purebuild.app'
+        type: string
+      version_name:
+        description: 'Version Name'
+        required: true
+        default: '1.0.0'
+        type: string
+      version_code:
+        description: 'Version Code'
+        required: true
+        default: '1'
+        type: string
+      build_type:
+        description: 'debug or release'
+        required: true
+        default: 'debug'
+        type: string
+      orientation:
+        description: 'PORTRAIT | LANDSCAPE | AUTO'
+        required: false
+        default: 'PORTRAIT'
+        type: string
+      fullscreen:
+        description: 'true or false'
+        required: false
+        default: 'false'
+        type: string
+      status_bar_color:
+        description: 'Hex color e.g. #FFFFFF'
+        required: false
+        default: '#FFFFFF'
+        type: string
+      bundle_ref:
+        description: 'Repo path to uploaded project_bundle.zip or .aab'
+        required: false
+        default: 'purebuild_bundle/project_bundle.zip'
+        type: string
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Cache Gradle dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-
+
+      - name: Install Python Pillow for Icon Resizing
+        run: python3 -m pip install --quiet pillow
+
+      - name: Prepare Output Directory
+        run: mkdir -p output_apk work_dir
+
+      - name: Decode Optional Release Keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > work_dir/release.jks
+            echo "HAS_KEYSTORE=true" >> "$GITHUB_ENV"
+          else
+            echo "HAS_KEYSTORE=false" >> "$GITHUB_ENV"
+          fi
+
+      - name: Path A - Build Web / HTML / CSS / JS / SPA / Capacitor ZIP
+        if: |
+          inputs.project_type == 'WEB_STATIC' ||
+          inputs.project_type == 'WEB_SPA_DIST' ||
+          inputs.project_type == 'SINGLE_SOURCE_FILE' ||
+          inputs.project_type == 'CAPACITOR_CORDOVA'
+        run: |
+          set -e
+          BUNDLE="${{ inputs.bundle_ref }}"
+          if [ ! -f "$BUNDLE" ]; then
+            echo "::error::Bundle not found at $BUNDLE"
+            exit 1
+          fi
+
+          mkdir -p work_dir/extracted work_dir/wrapper
+          unzip -q -o "$BUNDLE" -d work_dir/extracted
+
+          python3 - <<'PYEOF'
+          import os, json, base64, shutil, re
+          from PIL import Image
+          import io
+
+          app_name = """${{ inputs.app_name }}"""
+          pkg_id = """${{ inputs.package_id }}""".strip()
+          ver_name = """${{ inputs.version_name }}""".strip()
+          ver_code = int("""${{ inputs.version_code }}""".strip() or "1")
+          orientation = """${{ inputs.orientation }}""".strip().upper()
+          fullscreen = """${{ inputs.fullscreen }}""".strip().lower() == "true"
+          status_bar = """${{ inputs.status_bar_color }}""".strip() or "#FFFFFF"
+          entry_file = "index.html"
+          icon_b64 = None
+          perms = ["android.permission.INTERNET"]
+
+          manifest_path = "work_dir/extracted/purebuild_manifest.json"
+          if os.path.exists(manifest_path):
+              with open(manifest_path, "r", encoding="utf-8") as f:
+                  m = json.load(f)
+              entry_file = m.get("entryFilePath") or m.get("entry_file") or entry_file
+              icon_b64 = m.get("iconBase64") or m.get("icon_base64")
+              p_map = {
+                  "camera": "android.permission.CAMERA",
+                  "microphone": "android.permission.RECORD_AUDIO",
+                  "location": "android.permission.ACCESS_FINE_LOCATION",
+                  "vibrate": "android.permission.VIBRATE",
+                  "notifications": "android.permission.POST_NOTIFICATIONS",
+                  "bluetooth": "android.permission.BLUETOOTH_CONNECT",
+              }
+              mp = m.get("permissions", {})
+              if isinstance(mp, dict):
+                  for k, v in mp.items():
+                      if v and k in p_map:
+                          perms.append(p_map[k])
+
+          root = "work_dir/wrapper"
+          pkg_path = pkg_id.replace(".", "/")
+          src_dir = f"{root}/app/src/main/java/{pkg_path}"
+          assets_www = f"{root}/app/src/main/assets/www"
+          os.makedirs(src_dir, exist_ok=True)
+          os.makedirs(assets_www, exist_ok=True)
+          os.makedirs(f"{root}/app/src/main/res/values", exist_ok=True)
+
+          # Copy web files
+          for item in os.listdir("work_dir/extracted"):
+              if item == "purebuild_manifest.json":
+                  continue
+              s = os.path.join("work_dir/extracted", item)
+              d = os.path.join(assets_www, item)
+              if os.path.isdir(s):
+                  shutil.copytree(s, d, dirs_exist_ok=True)
+              else:
+                  shutil.copy2(s, d)
+
+          # Generate icons if provided
+          if icon_b64:
+              if "," in icon_b64:
+                  icon_b64 = icon_b64.split(",", 1)[1]
+              img = Image.open(io.BytesIO(base64.b64decode(icon_b64))).convert("RGBA")
+              sizes = {
+                  "mipmap-mdpi": 48,
+                  "mipmap-hdpi": 72,
+                  "mipmap-xhdpi": 96,
+                  "mipmap-xxhdpi": 144,
+                  "mipmap-xxxhdpi": 192,
+              }
+              for folder, px in sizes.items():
+                  out_d = f"{root}/app/src/main/res/{folder}"
+                  os.makedirs(out_d, exist_ok=True)
+                  img.resize((px, px), Image.LANCZOS).save(f"{out_d}/ic_launcher.png")
+
+          with open(f"{root}/settings.gradle.kts", "w") as f:
+              f.write('pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }\n'
+                      'dependencyResolutionManagement { repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS); repositories { google(); mavenCentral() } }\n'
+                      'rootProject.name = "PureBuildWrapper"\ninclude(":app")\n')
+
+          with open(f"{root}/build.gradle.kts", "w") as f:
+              f.write('plugins {\n'
+                      '    id("com.android.application") version "8.7.2" apply false\n'
+                      '    id("org.jetbrains.kotlin.android") version "2.0.21" apply false\n'
+                      '}\n')
+
+          with open(f"{root}/gradle.properties", "w") as f:
+              f.write("org.gradle.jvmargs=-Xmx2048m\nandroid.useAndroidX=true\nkotlin.code.style=official\n")
+
+          with open(f"{root}/app/build.gradle.kts", "w") as f:
+              f.write(f'''plugins {{
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }}
+          android {{
+              namespace = "{pkg_id}"
+              compileSdk = 35
+              defaultConfig {{
+                  applicationId = "{pkg_id}"
+                  minSdk = 26
+                  targetSdk = 35
+                  versionCode = {ver_code}
+                  versionName = "{ver_name}"
+              }}
+              buildTypes {{
+                  release {{
+                      isMinifyEnabled = false
+                  }}
+              }}
+              compileOptions {{
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }}
+              kotlinOptions {{
+                  jvmTarget = "17"
+              }}
+          }}
+          dependencies {{
+              implementation("androidx.core:core-ktx:1.15.0")
+              implementation("androidx.appcompat:appcompat:1.7.0")
+              implementation("androidx.webkit:webkit:1.12.1")
+          }}
+          ''')
+
+          orient_attr = ""
+          if orientation == "PORTRAIT":
+              orient_attr = 'android:screenOrientation="portrait"'
+          elif orientation == "LANDSCAPE":
+              orient_attr = 'android:screenOrientation="landscape"'
+
+          icon_attr = 'android:icon="@mipmap/ic_launcher"' if icon_b64 else ''
+          perm_xml = "\n    ".join([f'<uses-permission android:name="{p}" />' for p in sorted(set(perms))])
+
+          with open(f"{root}/app/src/main/AndroidManifest.xml", "w") as f:
+              f.write(f'''<?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              {perm_xml}
+              <application
+                  android:allowBackup="true"
+                  android:hardwareAccelerated="true"
+                  android:label="@string/app_name"
+                  {icon_attr}
+                  android:theme="@style/Theme.AppCompat.Light.NoActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      {orient_attr}
+                      android:configChanges="orientation|screenSize|keyboardHidden">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          ''')
+
+          safe_name = app_name.replace("&", "&amp;").replace("<", "&lt;").replace("'", "\\'")
+          with open(f"{root}/app/src/main/res/values/strings.xml", "w") as f:
+              f.write(f'<resources><string name="app_name">{safe_name}</string></resources>\n')
+
+          fs_flag = "true" if fullscreen else "false"
+          with open(f"{src_dir}/MainActivity.kt", "w") as f:
+              f.write(f'''package {pkg_id}
+
+          import android.annotation.SuppressLint
+          import android.graphics.Color
+          import android.net.Uri
+          import android.os.Bundle
+          import android.view.View
+          import android.webkit.*
+          import androidx.activity.OnBackPressedCallback
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.webkit.WebViewAssetLoader
+
+          class MainActivity : AppCompatActivity() {{
+              private lateinit var webView: WebView
+              private var filePathCallback: ValueCallback<Array<Uri>>? = null
+              private val filePicker = registerForActivityResult(
+                  ActivityResultContracts.StartActivityForResult()
+              ) {{ result ->
+                  val uris = WebChromeClient.FileChooserParams.parseResult(result.resultCode, result.data)
+                  filePathCallback?.onReceiveValue(uris)
+                  filePathCallback = null
+              }}
+
+              @SuppressLint("SetJavaScriptEnabled")
+              override fun onCreate(savedInstanceState: Bundle?) {{
+                  super.onCreate(savedInstanceState)
+                  try {{
+                      window.statusBarColor = Color.parseColor("{status_bar}")
+                  }} catch (_: Exception) {{}}
+
+                  if ({fs_flag}) {{
+                      @Suppress("DEPRECATION")
+                      window.decorView.systemUiVisibility = (
+                          View.SYSTEM_UI_FLAG_FULLSCREEN or
+                          View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                          View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                      )
+                  }}
+
+                  webView = WebView(this)
+                  setContentView(webView)
+
+                  val assetLoader = WebViewAssetLoader.Builder()
+                      .setDomain("appassets.purebuild.local")
+                      .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(this))
+                      .build()
+
+                  webView.settings.apply {{
+                      javaScriptEnabled = true
+                      domStorageEnabled = true
+                      allowFileAccess = false
+                      cacheMode = WebSettings.LOAD_DEFAULT
+                  }}
+
+                  webView.webViewClient = object : WebViewClient() {{
+                      override fun shouldInterceptRequest(
+                          view: WebView,
+                          request: WebResourceRequest
+                      ): WebResourceResponse? = assetLoader.shouldInterceptRequest(request.url)
+                  }}
+
+                  webView.webChromeClient = object : WebChromeClient() {{
+                      override fun onShowFileChooser(
+                          webView: WebView?,
+                          filePathCallback: ValueCallback<Array<Uri>>?,
+                          fileChooserParams: FileChooserParams?
+                      ): Boolean {{
+                          this@MainActivity.filePathCallback = filePathCallback
+                          val intent = fileChooserParams?.createIntent() ?: return false
+                          filePicker.launch(intent)
+                          return true
+                      }}
+                  }}
+
+                  webView.loadUrl("https://appassets.purebuild.local/assets/www/{entry_file}")
+
+                  onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {{
+                      override fun handleOnBackPressed() {{
+                          if (webView.canGoBack()) webView.goBack() else finish()
+                      }}
+                  }})
+              }}
+          }}
+          ''')
+          PYEOF
+
+          cd work_dir/wrapper
+          if [ "${{ inputs.build_type }}" = "release" ]; then
+            gradle assembleRelease --no-daemon
+            APK=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
+          else
+            gradle assembleDebug --no-daemon
+            APK=$(find app/build/outputs/apk/debug -name "*.apk" | head -n 1)
+          fi
+
+          SAFE_NAME=$(echo "${{ inputs.app_name }}" | tr -cd '[:alnum:]_-')
+          OUT_APK="../../output_apk/${SAFE_NAME:-App}_v${{ inputs.version_name }}.apk"
+          cp "$APK" "$OUT_APK"
+
+      - name: Path B - Build Raw Android Gradle Project ZIP
+        if: inputs.project_type == 'ANDROID_GRADLE'
+        run: |
+          set -e
+          BUNDLE="${{ inputs.bundle_ref }}"
+          if [ ! -f "$BUNDLE" ]; then
+            echo "::error::Bundle not found at $BUNDLE"
+            exit 1
+          fi
+          mkdir -p work_dir/gradle_proj
+          unzip -q -o "$BUNDLE" -d work_dir/gradle_proj
+
+          PROJ_ROOT=$(find work_dir/gradle_proj -maxdepth 3 -name "settings.gradle*" -exec dirname {} \; | head -n 1)
+          if [ -z "$PROJ_ROOT" ]; then
+            echo "::error::No settings.gradle found inside uploaded ZIP."
+            exit 1
+          fi
+
+          cd "$PROJ_ROOT"
+          if [ -f "./gradlew" ]; then
+            chmod +x ./gradlew
+            CMD="./gradlew"
+          else
+            CMD="gradle"
+          fi
+
+          if [ "${{ inputs.build_type }}" = "release" ]; then
+            $CMD assembleRelease --no-daemon
+          else
+            $CMD assembleDebug --no-daemon
+          fi
+
+          APK=$(find . -path "*/build/outputs/apk/*" -name "*.apk" | head -n 1)
+          if [ -z "$APK" ]; then
+            echo "::error::Build completed but no APK found."
+            exit 1
+          fi
+          SAFE_NAME=$(echo "${{ inputs.app_name }}" | tr -cd '[:alnum:]_-')
+          cp "$APK" "$GITHUB_WORKSPACE/output_apk/${SAFE_NAME:-App}_v${{ inputs.version_name }}.apk"
+
+      - name: Path C - Convert AAB App Bundle to Universal APK
+        if: inputs.project_type == 'APP_BUNDLE_AAB'
+        run: |
+          set -e
+          BUNDLE="${{ inputs.bundle_ref }}"
+          if [ ! -f "$BUNDLE" ]; then
+            echo "::error::AAB file not found at $BUNDLE"
+            exit 1
+          fi
+
+          curl -fsSL -o work_dir/bundletool.jar \
+            "https://github.com/google/bundletool/releases/download/1.17.2/bundletool-all-1.17.2.jar"
+
+          if [ "$HAS_KEYSTORE" = "true" ]; then
+            java -jar work_dir/bundletool.jar build-apks \
+              --bundle="$BUNDLE" \
+              --output=work_dir/app.apks \
+              --mode=universal \
+              --ks=work_dir/release.jks \
+              --ks-pass="pass:${{ secrets.KEYSTORE_PASSWORD }}" \
+              --ks-key-alias="${{ secrets.KEY_ALIAS }}" \
+              --key-pass="pass:${{ secrets.KEY_PASSWORD }}"
+          else
+            java -jar work_dir/bundletool.jar build-apks \
+              --bundle="$BUNDLE" \
+              --output=work_dir/app.apks \
+              --mode=universal
+          fi
+
+          unzip -q -o work_dir/app.apks universal.apk -d work_dir
+          SAFE_NAME=$(echo "${{ inputs.app_name }}" | tr -cd '[:alnum:]_-')
+          cp work_dir/universal.apk "output_apk/${SAFE_NAME:-App}_v${{ inputs.version_name }}.apk"
+
+      - name: Upload Compiled APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: purebuild-${{ inputs.build_id }}-apk
+          path: output_apk/*.apk
+          if-no-files-found: error
+          retention-days: 7
+          
