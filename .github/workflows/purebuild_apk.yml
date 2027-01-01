@@ -24,12 +24,12 @@ on:
         type: string
       version_name:
         description: 'Version Name'
-        required: true
+        required: false
         default: '1.0.0'
         type: string
       version_code:
         description: 'Version Code'
-        required: true
+        required: false
         default: '1'
         type: string
       build_type:
